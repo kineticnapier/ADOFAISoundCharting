@@ -306,6 +306,18 @@ content (carrier near 22.05 kHz at 44.1 kHz).
 | adaptive | 136,593 | 199 | 11.8 dB |
 | adaptive `--max-tiles 50000` | 49,999 | – | 4.1 dB |
 
+## Huge charts (tens of millions of tiles)
+
+`--path lattice` without `--trace` streams everything in chunks: above
+5,000,000 floors (or with `--steer-depth 0`) steering is skipped, the route is a
+Twirl-free lattice walk and nothing is held in memory per tile.
+`--path-format pathdata` writes the route as one letter per tile
+(`R T G L F B` = 0/60/…/300°) instead of numbers.
+
+30 s clip at `--rate 1000000 --max-tiles 0`: 12,950,118 tiles (431k/s),
+419,770 SetSpeed, 63.7 MB, 3.3 s, 229 MB peak memory. Timing is exact
+(verified against the game's floor-time formula). Tiles scale with `--rate`.
+
 ## Audible band only (`--min-freq` 20 Hz / `--max-freq` 20 kHz)
 
 The audible range is roughly 20 Hz–20 kHz. The input is high-passed at

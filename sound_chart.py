@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import shutil
 import subprocess
 import tempfile
@@ -192,24 +193,40 @@ def drop_isolated_hits(
     """Remove hits that are more than max_gap samples away from both neighbours.
 
     Such a pulse repeats slower than the lowest audible frequency, so it is
-    heard as a lone click instead of part of a tone. Rewrites the files in
-    place and returns the new hit count.
+    heard as a lone click instead of part of a tone. Streams in chunks (works
+    for hundreds of millions of hits) and returns the new hit count.
     """
     if count == 0:
         return 0
-    hits = np.fromfile(hit_path, dtype="<i8", count=count)
-    before = np.empty(count, dtype=np.int64)
-    after = np.empty(count, dtype=np.int64)
-    before[0] = hits[0] + 1  # time 0 counts as the previous neighbour
-    before[1:] = np.diff(hits)
-    after[:-1] = before[1:]
-    after[-1] = max_gap + 1
-    keep = ~((before > max_gap) & (after > max_gap))
-    hits[keep].tofile(hit_path)
-    if vol_path is not None:
-        vols = np.fromfile(vol_path, dtype="<i2", count=count)
-        vols[keep].tofile(vol_path)
-    return int(keep.sum())
+    hits = np.memmap(hit_path, dtype="<i8", mode="r", shape=(count,))
+    vols = np.memmap(vol_path, dtype="<i2", mode="r", shape=(count,)) if vol_path else None
+    out_h = hit_path.with_suffix(".kept")
+    out_v = vol_path.with_suffix(".kept") if vol_path else None
+    kept = 0
+    with out_h.open("wb") as fh, (out_v.open("wb") if out_v else open(os.devnull, "wb")) as fv:
+        for start in range(0, count, PCM_CHUNK_SAMPLES):
+            end = min(start + PCM_CHUNK_SAMPLES, count)
+            lo = max(0, start - 1)
+            hi = min(count, end + 1)
+            h = np.asarray(hits[lo:hi], dtype=np.int64)
+            cur = h[start - lo:start - lo + (end - start)]
+            # time -1 is the neighbour before the first hit; a virtual hit
+            # beyond max_gap follows the last one.
+            prev = np.concatenate([[-1], cur[:-1]]) if start == 0 else h[:end - start]
+            nxt = h[start - lo + 1:] if end < count else np.concatenate(
+                [cur[1:], [cur[-1] + max_gap + 1]])
+            before = cur - prev
+            after = nxt - cur
+            keep = ~((before > max_gap) & (after > max_gap))
+            cur[keep].astype("<i8").tofile(fh)
+            if vols is not None:
+                np.asarray(vols[start:end])[keep].astype("<i2").tofile(fv)
+            kept += int(keep.sum())
+    del hits, vols
+    os.replace(out_h, hit_path)
+    if out_v:
+        os.replace(out_v, vol_path)
+    return kept
 
 
 def bpm_for_gap_f(rate: int, gap: float) -> float:
@@ -497,16 +514,32 @@ LATTICE_DIRS = np.array([(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)], dt
 LATTICE_SAMPLES_PER_BEAT = 3   # 1 sample = 60 deg at the base BPM
 LATTICE_OUTSIDE_COST = 3.0     # per floor outside the target shape
 LATTICE_TWIRL_COST = 0.05      # per Twirl event
+STREAM_FLOORS = 5_000_000      # above this, lattice charts skip steering and stream
 
 
-def choose_lattice_unit(gaps: np.ndarray, ndirs: int, max_unit: int = 4096) -> int:
+def gap_histogram(hits: np.memmap, top: int) -> np.ndarray:
+    """Histogram of gaps (clipped to top+1), computed in chunks."""
+    hist = np.zeros(top + 2, dtype=np.int64)
+    n = len(hits)
+    for start in range(0, n - 1, PCM_CHUNK_SAMPLES):
+        end = min(start + PCM_CHUNK_SAMPLES, n - 1)
+        g = np.diff(np.asarray(hits[start:end + 1], dtype=np.int64))
+        hist += np.bincount(np.clip(g, 0, top + 1), minlength=top + 2)
+    return hist
+
+
+def choose_lattice_unit(
+    gaps: np.ndarray | None, ndirs: int, max_unit: int = 4096, hist: np.ndarray | None = None
+) -> int:
     """Samples per lattice step (360/ndirs deg) that lets the most gaps turn
     naturally, i.e. gap = k * unit with 1 <= k <= ndirs - 1 (no SetSpeed)."""
-    g = gaps.astype(np.int64)
-    if not len(g):
-        return 1
-    top = int(min(g.max(), max_unit * (ndirs - 1)))
-    hist = np.bincount(np.clip(g, 0, top + 1), minlength=top + 2)
+    if hist is None:
+        g = gaps.astype(np.int64)
+        if not len(g):
+            return 1
+        top = int(min(g.max(), max_unit * (ndirs - 1)))
+        hist = np.bincount(np.clip(g, 0, top + 1), minlength=top + 2)
+    top = len(hist) - 2
     best_u, best = 1, -1
     for u in range(1, max(1, top // 1) + 1):
         qs = np.arange(1, ndirs) * u
@@ -916,6 +949,7 @@ def write_actions(
     base_gap: float | None = None,
     mult: np.ndarray | None = None,
     twirl: np.ndarray | None = None,
+    speed_fn=None,
 ) -> tuple[int, int]:
     """Write SetSpeed (and optionally SetHitsound) events for a hit timeline.
 
@@ -950,7 +984,9 @@ def write_actions(
         # Speed for floor j (travel to j+1): hits[j] - hits[j-1], for j < n.
         h = np.asarray(hits[start:min(end + 1, n)], dtype=np.int64)
         gaps = np.diff(h)  # gaps[i] belongs to floor start+1+i
-        if base_bpm is None:
+        if speed_fn is not None:
+            speeds = speed_fn(gaps)
+        elif base_bpm is None:
             speeds = 60.0 * rate / gaps
         else:
             speeds = base_bpm * mult[start:start + len(gaps)]
@@ -994,6 +1030,37 @@ def write_actions(
     return speed_count, volume_count
 
 
+PATH_LETTERS = {6: "RTGLFB", 4: "RULD"}  # pathData chars for 0, 60/90, ... deg
+
+
+def write_lattice_stream(f, hits: np.memmap, unit: int, ndirs: int, path_format: str) -> None:
+    """Directions of a clockwise lattice walk without Twirls, streamed.
+
+    Gap = k*unit (k = 1..ndirs-1) turns k units; anything else goes straight.
+    """
+    n = len(hits)
+    half = ndirs // 2
+    letters = np.frombuffer(PATH_LETTERS[ndirs].encode(), dtype=np.uint8)
+    step = 360 // ndirs
+    d = 0
+    if path_format == "pathdata":
+        f.write(PATH_LETTERS[ndirs][0])
+    else:
+        f.write("0")
+    for start in range(0, n - 1, PCM_CHUNK_SAMPLES):
+        end = min(start + PCM_CHUNK_SAMPLES, n - 1)
+        g = np.diff(np.asarray(hits[start:end + 1], dtype=np.int64))
+        k0 = natural_turn(g, unit, ndirs)
+        k = np.where(k0 > 0, k0, half)
+        dirs = np.mod(d + np.cumsum(half - k), ndirs)
+        d = int(dirs[-1])
+        if path_format == "pathdata":
+            f.write(letters[dirs].tobytes().decode("ascii"))
+        else:
+            f.write(",")
+            f.write(",".join(map(str, (dirs * step).tolist())))
+
+
 def write_chart(
     output: Path,
     hits: np.memmap,
@@ -1007,16 +1074,27 @@ def write_chart(
     mult: np.ndarray | None = None,
     twirl: np.ndarray | None = None,
     absolute: np.ndarray | None = None,
+    path_writer=None,
+    path_format: str = "angledata",
+    speed_fn=None,
 ) -> tuple[int, int]:
     with output.open("w", encoding="utf-8", buffering=1024 * 1024) as f:
-        f.write('{"angleData":[')
-        write_angles(f, len(hits), theta, absolute)  # floor 0 + one floor per hit
-        f.write('],"settings":')
+        if path_format == "pathdata":
+            f.write('{"pathData":"')
+            path_writer(f)
+            f.write('","settings":')
+        else:
+            f.write('{"angleData":[')
+            if path_writer is not None:
+                path_writer(f)
+            else:
+                write_angles(f, len(hits), theta, absolute)  # floor 0 + one per hit
+            f.write('],"settings":')
         f.write(json.dumps(settings, ensure_ascii=False, separators=(",", ":")))
         f.write(',"actions":[')
         counts = write_actions(
             f, hits, rate, volumes=volumes, hitsound=hitsound, base_gap=base_gap,
-            mult=mult, twirl=twirl,
+            mult=mult, twirl=twirl, speed_fn=speed_fn,
         )
         f.write('],"decorations":[]}')
     return counts
@@ -1270,6 +1348,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         help="--trace: floors per smallest curve edge (default: chosen with the "
         "order so one lap covers the chart)",
+    )
+    p.add_argument(
+        "--path-format",
+        choices=("angledata", "pathdata"),
+        default="angledata",
+        help="pathdata writes the route as one letter per tile (R/T/G/L/F/B) instead "
+        "of numbers; ~1 byte per tile, for huge charts. Lattice (no Twirl) and "
+        "straight paths only",
     )
     p.add_argument(
         "--lattice-unit",
@@ -1580,7 +1666,42 @@ def main() -> int:
         initial_bpm = bpm_for_gap(args.rate, initial_gap)
         base_gap = None
         theta = mult = twirl = absolute = None
-        if args.path == "lattice":
+        path_writer = None
+        speed_fn = None
+        stream_lattice = (
+            args.path == "lattice" and not args.trace
+            and (args.steer_depth <= 0 or floors > STREAM_FLOORS or args.path_format == "pathdata")
+        )
+        if args.path_format == "pathdata" and args.path not in ("lattice", "straight"):
+            raise SystemExit("--path-format pathdata needs --path lattice or straight")
+        if args.path_format == "pathdata" and args.trace:
+            raise SystemExit("--path-format pathdata cannot express Twirl traces; use angledata")
+        if stream_lattice:
+            ndirs = 6
+            if args.steer_depth > 0:
+                print(f"      steering skipped ({floors:,} floors; streaming writer)")
+            top = max(1, 4096 * (ndirs - 1))
+            hist = gap_histogram(hits, top)
+            unit = args.lattice_unit or choose_lattice_unit(None, ndirs, hist=hist)
+            qs = np.arange(1, ndirs) * unit
+            natural = hist[qs[qs < len(hist) - 1]].sum() / max(1, hist.sum())
+            print(f"      lattice unit: {unit} sample(s) = {360 // ndirs} deg "
+                  f"({natural:.0%} of gaps turn without SetSpeed)")
+            base_gap = float(ndirs // 2 * unit)
+            initial_bpm = bpm_for_gap_f(args.rate, base_gap)
+            base_bpm_l = 60.0 * args.rate / base_gap
+
+            def speed_fn(gaps, _u=unit, _b=base_bpm_l):
+                k0 = natural_turn(gaps, _u, 6)
+                return np.where(k0 > 0, _b, _b * 3.0 * _u / np.maximum(gaps, 1))
+
+            def path_writer(f, _u=unit):
+                write_lattice_stream(f, hits, _u, 6, args.path_format)
+        elif args.path == "straight" and args.path_format == "pathdata":
+            def path_writer(f, _n=floors):
+                for c in range(0, _n, PCM_CHUNK_SAMPLES):
+                    f.write("R" * min(PCM_CHUNK_SAMPLES, _n - c))
+        elif args.path == "lattice":
             ndirs = 4 if args.trace == "hilbert" else 6
             gaps_all = np.diff(np.asarray(hits, dtype=np.int64))
             unit = args.lattice_unit or choose_lattice_unit(gaps_all, ndirs)
@@ -1661,6 +1782,9 @@ def main() -> int:
             mult=mult,
             twirl=twirl,
             absolute=absolute,
+            path_writer=path_writer,
+            path_format=args.path_format,
+            speed_fn=speed_fn,
         )
         del hits, volumes
 
