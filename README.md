@@ -59,34 +59,25 @@ ffmpeg -version
 ## Usage
 
 ```bash
-python sound_chart.py input.ogg -o output.adofai
+python sound_chart.py song.mp3          # pick a shape from the menu
+python sound_chart.py song.mp3 magic    # or name it (or its number)
 ```
 
-MP3/WAV/FLAC/etc. are also accepted as long as FFmpeg can decode them.
+| # | shape | route |
+|---|---|---|
+| 1 | `kuneku` | curvy path (constant average BPM, gaps as turn angles) |
+| 2 | `magic` | magic circle: 60° lattice filling a hexagram |
+| 3 | `circle` | magic circle: 60° lattice filling a circle |
+| 4 | `koch` | every floor on a Koch snowflake outline |
+| 5 | `hilbert` | fills a square along a Hilbert curve |
+| 6 | `gosper` | fills an island along a Gosper curve |
+| 7 | `straight` | straight line |
+| 8 | `record` | as many tiles as possible (1 MHz, pathData) |
 
-Useful options:
-
-```bash
-python sound_chart.py input.mp3 \
-  -o output.adofai \
-  --rate 44100 \
-  --hitsound Sidestick \
-  --title "My Sound Chart"
-```
-
-For a larger / higher-rate experiment:
-
-```bash
-python sound_chart.py input.ogg -o output_66k.adofai --engine pdm --rate 66000
-```
-
-To keep the tile count under a limit (e.g. for the vanilla game):
-
-```bash
-python sound_chart.py input.ogg -o small.adofai --engine pdm --max-tiles 500000 --gate-db -45
-```
-
-The program also creates a silent `.ogg` beside the chart. Keep both files in the same folder.
+Output is `<song>_<shape>.adofai` plus a silent OGG next to it; existing files
+are overwritten. `-o` sets another path. There is no tile limit (charts are
+meant for editors such as ExtremeEditor). The tuning options described below
+still exist for development but are hidden from `--help`.
 
 ## Output
 

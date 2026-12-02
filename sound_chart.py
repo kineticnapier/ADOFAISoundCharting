@@ -1272,12 +1272,54 @@ def create_silence(path: Path, duration: float) -> None:
     ])
 
 
+# The only choice a user makes: the shape of the route. Every shape uses the
+# full pulse density (no tile limit) and overwrites existing output.
+SHAPES: dict[str, tuple[str, dict]] = {
+    "kuneku": ("くねくね (curvy path)", {}),
+    "magic": ("魔法陣・六芒星 (hexagram)", {"path": "lattice"}),
+    "circle": ("魔法陣・円 (circle)", {"path": "lattice", "shape": "circle"}),
+    "koch": ("コッホ雪片の輪郭 (Koch snowflake)", {"path": "lattice", "trace": "koch"}),
+    "hilbert": ("ヒルベルト曲線 (fills a square)", {"path": "lattice", "trace": "hilbert"}),
+    "gosper": ("ゴスパー曲線 (fills an island)", {"path": "lattice", "trace": "gosper"}),
+    "straight": ("直線 (straight)", {"path": "straight"}),
+    "record": ("タイル数の記録狙い (1 MHz, ~430k tiles/s)",
+               {"path": "lattice", "path_format": "pathdata", "rate": 1_000_000}),
+}
+SHAPE_DEFAULTS = {"max_tiles": 0, "force": True}
+
+
+def pick_shape(value: str | None) -> str:
+    """Shape from a name or menu number; asks interactively when missing."""
+    names = list(SHAPES)
+    if value is None:
+        import sys
+
+        if not sys.stdin.isatty():
+            raise SystemExit("形を指定してください: " + ", ".join(names))
+        print("形を選んでください:")
+        for i, name in enumerate(names, 1):
+            print(f"  {i}. {SHAPES[name][0]}")
+        value = input("番号> ").strip()
+    if value.isdigit() and 1 <= int(value) <= len(names):
+        return names[int(value) - 1]
+    if value in SHAPES:
+        return value
+    raise SystemExit(f"不明な形: {value} (選べるのは 1-{len(names)} か " + ", ".join(names) + ")")
+
+
 def parse_args() -> argparse.Namespace:
+    epilog = "形 (shape):\n" + "\n".join(
+        f"  {i}. {name:<9} {SHAPES[name][0]}" for i, name in enumerate(SHAPES, 1)
+    ) + "\n\n例:\n  python sound_chart.py song.mp3\n  python sound_chart.py song.mp3 magic"
     p = argparse.ArgumentParser(
-        description="Encode audio as an ultra-dense ADOFAI hitsound chart using 1-bit PDM."
+        description="音声を入れて形を選ぶと、ヒットサウンドで音が鳴る ADOFAI 譜面を出力します。",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("input", type=Path, help="Input audio file understood by FFmpeg")
-    p.add_argument("-o", "--output", type=Path, help="Output .adofai path")
+    p.add_argument("input", type=Path, help="音声ファイル (mp3/ogg/wav など)")
+    p.add_argument("route", nargs="?", metavar="shape", help="形の名前か番号 (省略するとメニュー)")
+    p.add_argument("-o", "--output", type=Path, help="出力先 (省略時: <曲名>_<形>.adofai)")
+
     p.add_argument(
         "--engine",
         choices=("tiles", "playsound", "pdm"),
@@ -1463,11 +1505,23 @@ def parse_args() -> argparse.Namespace:
         help="Silent OGG file name (default: <chart name>_silence.ogg)",
     )
     p.add_argument("--force", action="store_true", help="Overwrite existing outputs")
-    return p.parse_args()
+    for action in p._actions:
+        if action.dest not in ("help", "input", "route", "output"):
+            action.help = argparse.SUPPRESS  # internal tuning knobs, not for users
+
+    pre, _ = p.parse_known_args()
+    shape = pick_shape(pre.route)
+    p.set_defaults(**SHAPE_DEFAULTS, **SHAPES[shape][1])
+    args = p.parse_args()
+    args.shape_name = shape
+    if args.output is None:
+        args.output = args.input.with_name(f"{args.input.stem}_{shape}.adofai")
+    return args
 
 
 def main() -> int:
     args = parse_args()
+    print(f"形: {SHAPES[args.shape_name][0]}")
     if args.rate is None:
         args.rate = DEFAULT_PDM_RATE if args.engine == "pdm" else DEFAULT_PLAYSOUND_RATE
 
