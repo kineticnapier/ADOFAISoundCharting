@@ -198,8 +198,12 @@ def drop_isolated_hits(
     """
     if count == 0:
         return 0
-    hits = np.memmap(hit_path, dtype="<i8", mode="r", shape=(count,))
-    vols = np.memmap(vol_path, dtype="<i2", mode="r", shape=(count,)) if vol_path else None
+    # Plain reads instead of np.memmap: on Windows a mapped file stays locked
+    # and cannot be replaced afterwards.
+    def read(path: Path, dtype: str, lo: int, hi: int) -> np.ndarray:
+        size = np.dtype(dtype).itemsize
+        return np.fromfile(path, dtype=dtype, count=hi - lo, offset=lo * size)
+
     out_h = hit_path.with_suffix(".kept")
     out_v = vol_path.with_suffix(".kept") if vol_path else None
     kept = 0
@@ -208,21 +212,18 @@ def drop_isolated_hits(
             end = min(start + PCM_CHUNK_SAMPLES, count)
             lo = max(0, start - 1)
             hi = min(count, end + 1)
-            h = np.asarray(hits[lo:hi], dtype=np.int64)
+            h = read(hit_path, "<i8", lo, hi).astype(np.int64)
             cur = h[start - lo:start - lo + (end - start)]
             # time -1 is the neighbour before the first hit; a virtual hit
             # beyond max_gap follows the last one.
             prev = np.concatenate([[-1], cur[:-1]]) if start == 0 else h[:end - start]
             nxt = h[start - lo + 1:] if end < count else np.concatenate(
                 [cur[1:], [cur[-1] + max_gap + 1]])
-            before = cur - prev
-            after = nxt - cur
-            keep = ~((before > max_gap) & (after > max_gap))
+            keep = ~(((cur - prev) > max_gap) & ((nxt - cur) > max_gap))
             cur[keep].astype("<i8").tofile(fh)
-            if vols is not None:
-                np.asarray(vols[start:end])[keep].astype("<i2").tofile(fv)
+            if vol_path is not None:
+                read(vol_path, "<i2", start, end)[keep].astype("<i2").tofile(fv)
             kept += int(keep.sum())
-    del hits, vols
     os.replace(out_h, hit_path)
     if out_v:
         os.replace(out_v, vol_path)
@@ -1567,7 +1568,11 @@ def main() -> int:
     steps = 4 if args.engine == "playsound" else 5
     vol_path = None
 
-    with tempfile.TemporaryDirectory(prefix="adofai_sound_chart_") as tmp:
+    # ignore_cleanup_errors: on Windows a still-mapped temp file must not turn a
+    # finished chart into a crash.
+    with tempfile.TemporaryDirectory(
+        prefix="adofai_sound_chart_", ignore_cleanup_errors=True
+    ) as tmp:
         tmpdir = Path(tmp)
         raw_path = tmpdir / "audio.f32le"
         hit_path = tmpdir / "hits.i64"
